@@ -3,7 +3,7 @@
 // 接收: openclaw Hook 转发消息到 /webhook
 import http from 'http'
 import https from 'https'
-import { exec } from 'child_process'
+import { exec, spawn } from 'child_process'
 import fs from 'fs'
 import path from 'path'
 
@@ -333,11 +333,20 @@ function startCodexSession(prompt, replyTarget, projectName) {
   }
 
   const id = ++sessionCounter
-  const cmd = `codex run "${prompt.replace(/"/g, '\\"')}"`
 
-  console.log(`[${project}] [会话 #${id}] 启动: ${cmd} (cwd: ${cwd})`)
+  console.log(`[${project}] [会话 #${id}] 启动 codex exec (cwd: ${cwd})`)
+  console.log(`[${project}] [会话 #${id}] prompt: ${prompt.slice(0, 200)}...`)
 
-  const proc = exec(cmd, { maxBuffer: 1024 * 1024 * 20, cwd })
+  // 将 prompt 写入临时文件，避免命令行参数和 stdin 的各种问题
+  const promptFile = path.join(LOG_DIR, `prompt-${id}.txt`)
+  fs.writeFileSync(promptFile, prompt)
+
+  // 用 shell 执行: cat prompt | codex exec -
+  const proc = spawn('sh', ['-c', `cat "${promptFile}" | codex exec - --json --dangerously-bypass-approvals-and-sandbox -c model_reasoning_effort="medium"`], {
+    cwd,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: process.env,
+  })
 
   let outputBuffer = ''
 
@@ -353,52 +362,91 @@ function startCodexSession(prompt, replyTarget, projectName) {
 
   activeSessions.set(id, session)
 
+  // 调试: 验证进程创建
+  console.log(`[${project}] [会话 #${id}] PID: ${proc.pid}, stdout readable: ${proc.stdout?.readable}, stderr readable: ${proc.stderr?.readable}`)
+  proc.on('error', (err) => console.error(`[${project}] [会话 #${id}] spawn error:`, err.message))
+
+  // 记录启动时间和最后活动时间
+  session.startedAt = Date.now()
+  session.lastActivity = Date.now()
+  session.phase = 'MCP 启动中...'
+
+  // 心跳: 每 30 秒检查一次，如果没有新输出就告知用户还在思考
+  session._heartbeat = setInterval(async () => {
+    if (session.status !== 'running') {
+      clearInterval(session._heartbeat)
+      return
+    }
+    const elapsed = Math.round((Date.now() - session.startedAt) / 1000)
+    const idle = Math.round((Date.now() - session.lastActivity) / 1000)
+    // 超过 30 秒没有新输出才发心跳
+    if (idle >= 30) {
+      await replyToSource(replyTarget,
+        `[${project}] [会话 #${id}] ${session.phase} (${elapsed}s)\n` +
+        `s ${id} !stop 可终止`)
+    }
+  }, 30000)
+
+  // --json 模式下 stdout 输出 JSONL 事件流
   proc.stdout.on('data', async (data) => {
-    outputBuffer += data.toString()
-    // 去抖动：等 500ms 收集完整输出
+    const chunk = data.toString()
+    console.log(`[${project}] [会话 #${id}] stdout chunk (${chunk.length} bytes): ${chunk.slice(0, 200)}`)
+    session.lastActivity = Date.now()
+    outputBuffer += chunk
     clearTimeout(session._debounce)
     session._debounce = setTimeout(async () => {
-      const output = outputBuffer.trim()
+      const raw = outputBuffer.trim()
       outputBuffer = ''
-      if (!output) return
+      if (!raw) return
 
-      session.history.push({ role: 'assistant', content: output })
-      session.lastOutput = output
+      // 更新阶段状态（从 JSONL 事件推断）
+      if (raw.includes('"turn.started"')) session.phase = 'AI 推理中...'
+      if (raw.includes('"thread.started"')) session.phase = 'AI 推理中...'
 
-      // 检测是否需要用户输入
-      const needsInput = /\(y\/n\)|approve|confirm|continue\?|proceed\?/i.test(output)
+      // 解析 JSONL，提取有意义的文本内容
+      const text = parseCodexJsonl(raw)
+      if (!text) return
 
-      const formatted = formatSessionOutput(output, 3000)
+      session.phase = '已有输出'
+      session.history.push({ role: 'assistant', content: text })
+      session.lastOutput = text
 
-      let msg = `[${project}] [会话 #${id}]\n${formatted}`
-      if (needsInput) {
-        msg +=
-          `\n---\n` +
-          `Codex 等待确认:\n` +
-          `  回复 "s ${id} y" 确认继续\n` +
-          `  回复 "s ${id} n" 取消\n` +
-          `  回复 "s ${id} <你的修改意见>" 发送反馈`
-      } else {
-        msg +=
-          `\n---\n` +
-          `回复 "s ${id} <消息>" 继续对话\n` +
-          `回复 "s ${id} !stop" 结束会话`
-      }
+      const formatted = formatSessionOutput(text, 3000)
+      const msg =
+        `[${project}] [会话 #${id}]\n${formatted}\n---\n` +
+        `codex@${project} <新指令> 继续\n` +
+        `s ${id} !stop 结束`
 
       await replyToSource(replyTarget, msg)
-    }, 500)
+    }, 1000)
   })
 
   proc.stderr.on('data', async (data) => {
+    session.lastActivity = Date.now()
     const errText = data.toString().trim()
     if (errText) {
-      console.log(`[会话 #${id}] stderr: ${errText}`)
+      console.log(`[${project}] [会话 #${id}] stderr: ${errText}`)
+      // 更新阶段状态
+      if (errText.includes('mcp startup: ready')) {
+        session.phase = 'AI 推理中...'
+      } else if (errText.includes('mcp:') && errText.includes('starting')) {
+        session.phase = 'MCP 启动中...'
+      } else if (errText.includes('mcp:') && errText.includes('ready')) {
+        // 部分 MCP ready，不更新
+      }
     }
   })
 
   proc.on('close', async (code) => {
     session.status = 'ended'
-    const msg = `[${project}] [会话 #${id}] 已结束 (退出码: ${code})`
+    clearInterval(session._heartbeat)
+    const elapsed = Math.round((Date.now() - session.startedAt) / 1000)
+    let msg = `[${project}] [会话 #${id}] 已结束 (退出码: ${code}, 耗时: ${elapsed}s)`
+    // 如果有最后输出但还没发过，补发
+    if (session.lastOutput) {
+      const formatted = formatSessionOutput(session.lastOutput, 3000)
+      msg += `\n\n${formatted}`
+    }
     console.log(msg)
     await replyToSource(replyTarget, msg)
     // 5 分钟后清理
@@ -421,8 +469,16 @@ function sendToSession(sessionId, input) {
   }
 
   session.history.push({ role: 'user', content: input })
-  session.process.stdin.write(input + '\n')
-  return { ok: true }
+
+  // codex exec 是非交互式的，stdin 已关闭
+  // 用户如需追加指令，建议开新会话
+  try {
+    if (session.process.stdin.writable) {
+      session.process.stdin.write(input + '\n')
+      return { ok: true }
+    }
+  } catch {}
+  return { error: `会话 #${sessionId} 为非交互模式，请用 "codex <新指令>" 开新会话` }
 }
 
 // ---------- 智能摘要 ----------
@@ -482,6 +538,54 @@ function summarizeCodexOutput(fullOutput) {
  * 格式化 Codex 会话输出为 QQ 消息
  * 策略: 保留最后部分（最新进度）+ 摘要
  */
+/**
+ * 解析 codex exec --json 输出的 JSONL 事件流，提取可读文本
+ * 只保留 assistant 消息、工具调用结果、错误等关键事件
+ */
+function parseCodexJsonl(raw) {
+  const lines = raw.split('\n').filter(Boolean)
+  const parts = []
+
+  for (const line of lines) {
+    try {
+      const ev = JSON.parse(line)
+      const type = ev.type || ev.event
+
+      // assistant 输出的文本
+      if (type === 'message' && ev.role === 'assistant') {
+        const text = Array.isArray(ev.content)
+          ? ev.content.filter(c => c.type === 'text').map(c => c.text).join('')
+          : ev.content || ''
+        if (text) parts.push(text)
+      }
+
+      // 工具调用（执行的命令）
+      if (type === 'tool_call' || type === 'function_call') {
+        const name = ev.name || ev.function?.name
+        const args = ev.arguments || ev.function?.arguments
+        if (name) parts.push(`[执行] ${name}(${typeof args === 'string' ? args.slice(0, 200) : JSON.stringify(args || {}).slice(0, 200)})`)
+      }
+
+      // 工具结果
+      if (type === 'tool_result' || type === 'function_result') {
+        const output = ev.output || ev.result || ''
+        const text = typeof output === 'string' ? output : JSON.stringify(output)
+        if (text) parts.push(`[结果] ${text.slice(0, 500)}`)
+      }
+
+      // 错误事件
+      if (type === 'error') {
+        parts.push(`[错误] ${ev.message || JSON.stringify(ev)}`)
+      }
+    } catch {
+      // 非 JSON 行，直接当文本处理
+      if (line.trim()) parts.push(line)
+    }
+  }
+
+  return parts.join('\n').trim()
+}
+
 function formatSessionOutput(output, maxLen) {
   if (output.length <= maxLen) return output
 
@@ -515,7 +619,9 @@ function isSafe(cmd) {
 // ---------- 工具函数 ----------
 
 function isAdmin(senderId) {
-  return !ADMIN_ID || String(senderId) === String(ADMIN_ID)
+  if (!ADMIN_ID) return true
+  const id = String(senderId)
+  return id === ADMIN_ID || id.includes(ADMIN_ID) || ADMIN_ID.includes(id)
 }
 
 /**
@@ -524,20 +630,30 @@ function isAdmin(senderId) {
  */
 function parseWebhookEvent(event) {
   const content = event.content || event.message || ''
-  const senderId = event.senderId || event.from || event.metadata?.senderId || ''
+  const rawSenderId = event.senderId || event.from || event.metadata?.senderId || ''
   const channelId = event.channelId || 'qqbot'
 
-  // 构建回复目标
-  // 优先使用事件中的 conversationId 或 from 字段
-  let replyTarget = event.replyTarget || ''
-  if (!replyTarget && event.from) {
-    replyTarget = event.from
-  }
-  if (!replyTarget && ADMIN_ID) {
-    replyTarget = ADMIN_ID
-  }
+  // 从 "qqbot:c2c:OPENID" 格式中提取纯 OPENID
+  const senderId = extractOpenId(rawSenderId)
+
+  // 构建回复目标（需要纯 OPENID 才能调 QQ API）
+  let replyTarget = extractOpenId(event.replyTarget || event.from || '') || ADMIN_ID
 
   return { content, senderId, channelId, replyTarget }
+}
+
+/** 从 "qqbot:c2c:OPENID" / "qqbot:group:ID" 等格式提取最后一段 ID */
+function extractOpenId(raw) {
+  const str = String(raw || '')
+  // 格式: qqbot:c2c:OPENID 或 qqbot:group:OPENID
+  const parts = str.split(':')
+  if (parts.length >= 3 && parts[0] === 'qqbot') {
+    const id = parts.slice(2).join(':')
+    // 如果是群消息，保留 group: 前缀
+    if (parts[1] === 'group') return `group:${id}`
+    return id
+  }
+  return str
 }
 
 // ---------- 日志记录 ----------
