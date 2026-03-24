@@ -3,3 +3,5 @@ node_modules/
 agent_logs/
 agent.log
 *.log
+connect-server.sh
+connect-tunnel.sh

@@ -3,9 +3,11 @@
 # 连接服务器 — 建立 SSH 双向隧道
 # 反向隧道: 服务器 5173 → 本地 5173 (agent.js 接收 webhook)
 # 正向隧道: 本地 18789 → 服务器 18789 (agent.js 调用 Gateway API)
+#
+# 复制此文件为 connect-tunnel.sh 并修改配置
 
-SSH_KEY="/Users/xyr723/Library/Containers/com.tencent.WeWorkMac/Data/Documents/Profiles/B4E2EA297D98A3FEF780695B79DCE7E7/Caches/Files/2026-03/d3f02596d795cb2f9172b2622cd9a984/crayfish-key.pem"
-SERVER="root@101.96.196.16"
+SSH_KEY="/path/to/your/ssh-key.pem"
+SERVER="root@your-server-ip"
 
 # 反向隧道: 服务器 5173 → 本地 5173 (webhook 转发)
 REVERSE_REMOTE=5173
@@ -39,9 +41,6 @@ echo "  按 Ctrl+C 断开"
 echo "========================================"
 echo ""
 
-# -R 反向隧道: 服务器端口 → 本地端口
-# -L 正向隧道: 本地端口 → 服务器端口
-# -N 不执行远程命令，仅建立隧道
 exec ssh \
   -i "$SSH_KEY" \
   -R "${REVERSE_REMOTE}:localhost:${REVERSE_LOCAL}" \
